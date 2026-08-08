@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.py[cod]
+.cache/
+.env
+*.log
+.pytest_cache/
+.ruff_cache/
+uv.lock
