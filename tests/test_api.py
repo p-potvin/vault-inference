@@ -162,6 +162,41 @@ def test_budget_stop_blocks_paid_requests(client, bud, monkeypatch):
     assert "budget" in r.json()["detail"].lower()
 
 
+def test_paid_calls_are_serialised_so_the_cap_cannot_be_raced(client, bud, monkeypatch):
+    """check() reads and record() writes only after the response returns.
+
+    Without a gate, concurrent requests all pass the check against the same
+    stale total and collectively blow the cap. Flagged by an automated review
+    of this very file.
+    """
+    import asyncio as _asyncio
+
+    monkeypatch.setattr(main.settings, "monthly_budget_usd", 1.0)
+    monkeypatch.setattr(main.settings, "enable_local_fallback", False)
+    paid = resolve_remote("code-paid")
+    bud._pricing = {paid: {"input_per_mtok": 0.0, "output_per_mtok": 1e9, "free": False}}
+
+    concurrent = 0
+    peak = 0
+
+    async def slow_chat(model, messages, max_tokens, temperature, top_p):
+        nonlocal concurrent, peak
+        concurrent += 1
+        peak = max(peak, concurrent)
+        await _asyncio.sleep(0.02)
+        concurrent -= 1
+        return "x", model, 1, 1
+
+    monkeypatch.setattr(main.remote, "chat", slow_chat)
+    payload = {"model": "code-paid", "messages": [{"role": "user", "content": "x"}]}
+    codes = [client.post("/v1/chat/completions", json=payload).status_code for _ in range(3)]
+
+    assert peak == 1, f"paid calls ran {peak} at a time; the cap can be raced"
+    # First succeeds and blows the budget; the rest must be refused.
+    assert codes[0] == 200
+    assert codes[1:] == [503, 503]
+
+
 def test_free_role_still_served_after_paid_budget_is_gone(client, bud, monkeypatch):
     """The whole point of routing to a free model by default."""
     monkeypatch.setattr(main.settings, "monthly_budget_usd", 1.0)

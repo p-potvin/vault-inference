@@ -12,6 +12,7 @@ Consumers speak OpenAI wire format and address a ROLE ("code", "general",
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -78,9 +79,28 @@ async def auth(x_api_key: str | None = Header(default=None)) -> None:
         raise HTTPException(status_code=401, detail="invalid or missing X-API-Key")
 
 
+# Serialises PAID remote calls. `budget.check()` reads the ledger and
+# `budget.record()` writes it only after the response returns, so the two are not
+# atomic: without this, N concurrent requests all pass the check against the same
+# stale total and collectively blow the cap. Holding paid calls to one in flight
+# bounds the overshoot at exactly one request, which is what budget.py claims.
+# Free models are deliberately not gated — they cannot overspend, and serialising
+# them would throttle the path meant to absorb load once the budget is gone.
+_paid_gate = asyncio.Semaphore(1)
+
+
 def _project(header: str | None) -> str:
     """Which VaultWares project is spending. Enables per-project attribution."""
     return (header or "unknown").strip()[:64]
+
+
+@asynccontextmanager
+async def _spend_gate(model_id: str):
+    if budget.is_free(model_id):
+        yield
+        return
+    async with _paid_gate:
+        yield
 
 
 def _effective_max_tokens(model_id: str, requested: int) -> int:
@@ -183,20 +203,21 @@ async def chat(req: ChatRequest, x_vw_project: str | None = Header(default=None)
     budget_error: str | None = None
     max_tokens = _effective_max_tokens(model_id, req.max_tokens)
     try:
-        budget.check(model_id)
-        t0 = time.perf_counter()
-        text, served, p_tok, c_tok = await remote.chat(
-            model_id, messages, max_tokens, req.temperature, req.top_p
-        )
-        latency_ms = int((time.perf_counter() - t0) * 1000)
-        budget.record(
-            project=project,
-            model=model_id,
-            served_model=served,
-            prompt_tokens=p_tok,
-            completion_tokens=c_tok,
-            latency_ms=latency_ms,
-        )
+        async with _spend_gate(model_id):
+            budget.check(model_id)
+            t0 = time.perf_counter()
+            text, served, p_tok, c_tok = await remote.chat(
+                model_id, messages, max_tokens, req.temperature, req.top_p
+            )
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+            budget.record(
+                project=project,
+                model=model_id,
+                served_model=served,
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                latency_ms=latency_ms,
+            )
         return ChatResponse(
             id=f"chatcmpl-{uuid.uuid4().hex[:24]}",
             created=int(time.time()),
