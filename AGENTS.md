@@ -12,7 +12,7 @@ this host's capacity. Consumers get an OpenAI-compatible API and address roles,
 not model ids.
 
 The local GPU path in `app/engine.py` is a **fallback**, not the product. It
-exists so consumers degrade instead of failing when the daily budget is gone.
+exists so consumers degrade instead of failing when the monthly budget is gone.
 Do not reorient the repo around it.
 
 ## NEVER loop against HuggingFace
@@ -87,7 +87,7 @@ Rules that follow from that:
 - When several live providers serve a model, the guard assumes the **most
   expensive**. Do not "fix" this to the cheapest — undercounting is the
   direction that costs money.
-- `daily_token_cap` is not redundant with the dollar cap. It catches models the
+- `monthly_token_cap` is not redundant with the dollar cap. It catches models the
   router prices at nothing, which still burn credits.
 - Test scripts that hit the live router (`scripts/probe_hf.py`) spend real
   money. Keep them tiny.

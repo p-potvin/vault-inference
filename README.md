@@ -1,6 +1,6 @@
 # vault-inference
 
-A local gateway that spends the daily HuggingFace inference allowance across
+A local gateway that spends the monthly HuggingFace inference allowance across
 HF's hosted models and fans the results out to VaultWares projects over an
 OpenAI-compatible API.
 
@@ -8,6 +8,9 @@ The point is reach, not local compute: the router serves models far larger than
 this host could hold (DeepSeek-V4-Flash, Kimi-K3, GLM-5.2, gpt-oss-120b,
 Qwen3.6-35B), and the credits are otherwise unspent. The local 12 GB GPU stays
 in the picture only as a fallback for when the budget is gone.
+
+**This repo owns the HTTP inference servers.** `vaultwares-api` does not run AI
+— it is the gateway to the databases, so only telemetry ingest goes there.
 
 ## Architecture
 
@@ -32,13 +35,15 @@ Against the live router, Sat 08 Aug 2026:
 |---|---|
 | Auth | `clopeux`, PRO, prepaid, `canPay: true` |
 | Catalogue | 131 models, 110 carrying pricing |
-| `code` → Qwen2.5-Coder-32B | serves, correct rename output |
-| `general` → DeepSeek-V4-Flash | serves, streaming verified |
+| `code`/`general` → Bonsai (free) | correct rename output, 1682 completion tokens, $0 |
+| `code-paid` → Qwen2.5-Coder-32B | correct rename output |
+| `general-paid` → DeepSeek-V4-Flash | serves, streaming verified |
 | `reasoning` → DeepSeek-R1 | serves (as `deepseek-r1-turbo`) |
 | `embed` → bge-m3 | 1024-dim, EN + FR |
 | Budget hard stop | 503 non-streaming, refusal frame on streaming |
+| Free bypasses the stop | verified — free role still serves once paid budget is gone |
 | Cost math | 38in+24out on Coder-32B = $7.08e-6, matches to the digit |
-| Tests / lint | 15 passed / ruff clean |
+| Tests / lint | 20 passed / ruff clean |
 
 ## Setup
 
@@ -152,7 +157,7 @@ What is exact and what is not:
   a request is only recorded after it returns, so one in-flight call can cross
   the line; and an abandoned stream never delivers its usage frame.
 
-`daily_token_cap` is a second guard in tokens, because a model with no published
+`monthly_token_cap` is a second guard in tokens, because a model with no published
 price would otherwise be counted as free while still burning real credits.
 
 ```bash

@@ -2,7 +2,7 @@
 
 ## What this is
 
-A gateway spending the daily HF inference allowance across HF-hosted models,
+A gateway spending the monthly HF inference allowance across HF-hosted models,
 distributed to VaultWares projects over an OpenAI-compatible API. The local GPU
 is a fallback, not the product.
 
