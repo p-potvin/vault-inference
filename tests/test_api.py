@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from app import main
 from app.budget import Budget, BudgetExceeded
 from app.registry import resolve_remote
+from app.remote import ChatResult
 
 
 @pytest.fixture
@@ -25,7 +26,14 @@ def bud(tmp_path, monkeypatch):
 @pytest.fixture
 def client(monkeypatch, bud):
     async def fake_chat(model, messages, max_tokens, temperature, top_p):
-        return "pong", f"{model}-Turbo", 10, 5
+        return ChatResult(
+            text="pong",
+            served_model=f"{model}-Turbo",
+            prompt_tokens=10,
+            completion_tokens=5,
+            provider="together",
+            finish_reason="stop",
+        )
 
     async def fake_embed(model, texts):
         return [[0.0, 1.0]] * len(texts), model, 3
@@ -185,7 +193,7 @@ def test_paid_calls_are_serialised_so_the_cap_cannot_be_raced(client, bud, monke
         peak = max(peak, concurrent)
         await _asyncio.sleep(0.02)
         concurrent -= 1
-        return "x", model, 1, 1
+        return ChatResult(text="x", served_model=model, prompt_tokens=1, completion_tokens=1)
 
     monkeypatch.setattr(main.remote, "chat", slow_chat)
     payload = {"model": "code-paid", "messages": [{"role": "user", "content": "x"}]}
@@ -313,7 +321,30 @@ def test_free_tokens_do_not_count_against_the_token_cap(bud, monkeypatch):
 def test_cost_math(bud):
     bud._pricing = {"m": {"input_per_mtok": 0.06, "output_per_mtok": 0.20}}
     # 1M input at $0.06 + 1M output at $0.20
-    assert bud.price_of("m", 1_000_000, 1_000_000) == pytest.approx(0.26)
+    cost, exact = bud.price_of("m", 1_000_000, 1_000_000)
+    assert cost == pytest.approx(0.26)
+    assert exact is False  # no provider given -> worst-case rate, not exact
+
+
+def test_actual_provider_prices_exactly_not_worst_case(bud):
+    """`x-inference-provider` names who served it, so guessing is unnecessary."""
+    bud._pricing = {
+        "m": {
+            "input_per_mtok": 9.0,  # worst-case across providers
+            "output_per_mtok": 9.0,
+            "free": False,
+            "providers": {
+                "cheapo": {"input_per_mtok": 1.0, "output_per_mtok": 1.0},
+                "spendy": {"input_per_mtok": 9.0, "output_per_mtok": 9.0},
+            },
+        }
+    }
+    cost, exact = bud.price_of("m", 1_000_000, 0, provider="cheapo")
+    assert (cost, exact) == (pytest.approx(1.0), True)
+
+    # Unknown provider must NOT silently price at zero — fall back to worst case.
+    cost, exact = bud.price_of("m", 1_000_000, 0, provider="never-heard-of-it")
+    assert (cost, exact) == (pytest.approx(9.0), False)
 
 
 def test_unpriced_reporting_reflects_pricing_not_history(bud):
