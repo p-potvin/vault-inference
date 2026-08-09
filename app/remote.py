@@ -64,7 +64,8 @@ def _timing(headers) -> tuple[int | None, int | None]:
         if not raw:
             return None
         try:
-            return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            # 3.11+ parses the trailing Z directly; no substitution needed.
+            return datetime.fromisoformat(raw)
         except ValueError:
             return None
 
