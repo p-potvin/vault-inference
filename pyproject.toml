@@ -5,8 +5,8 @@ description = "Local HuggingFace inference server for VaultWares projects"
 requires-python = ">=3.12,<3.13"
 
 dependencies = [
-    "torch==2.5.1+cu121",
-    "transformers>=4.46,<4.50",
+    "torch==2.13.0",
+    "transformers>=4.46,<5.15",
     "accelerate>=1.1",
     "bitsandbytes>=0.45",
     "sentencepiece>=0.2",
