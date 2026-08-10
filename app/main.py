@@ -339,6 +339,9 @@ async def embeddings(
             completion_tokens=0,
             kind="embedding",
             latency_ms=int((time.perf_counter() - t0) * 1000),
+            # Embeddings are billed by time, which is not knowable now. Recorded
+            # at $0 and corrected by the hourly settle pass, rather than guessed.
+            cost_state="provisional",
         )
     except (BudgetExceeded, remote.RemoteError) as e:
         raise HTTPException(status_code=503, detail=str(e)) from e

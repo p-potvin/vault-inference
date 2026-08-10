@@ -355,6 +355,91 @@ def test_unpriced_reporting_reflects_pricing_not_history(bud):
     assert bud.status()["unknown_price_models"] == []
 
 
+# -- provisional cost / hourly settle --------------------------------------
+
+
+def test_embedding_cost_is_provisional_not_a_guess(client, bud):
+    client.post("/v1/embeddings", json={"model": "embed", "input": ["a"]})
+    rows = bud.provisional_rows(kind="embedding")
+    assert len(rows) == 1
+    # Recorded at zero, flagged as unfinished, NOT estimated. Embeddings are
+    # billed by time and a guess would be indistinguishable from a real figure.
+    assert bud.status()["provisional_rows"] == 1
+    assert bud.spent_this_month() == 0.0
+
+
+def test_settle_replaces_provisional_cost_and_splits_it(bud):
+    for rid in ("r1", "r2"):
+        bud.record(
+            project="vault-raggae", model="BAAI/bge-m3", served_model=None,
+            prompt_tokens=10, completion_tokens=0, kind="embedding",
+            cost_state="provisional",
+        )
+        bud._conn.execute("UPDATE spend SET request_id = ? WHERE request_id IS NULL", (rid,))
+    bud._conn.commit()
+
+    n = bud.settle(request_ids=["r1", "r2"], cost_usd=0.004)
+    assert n == 2
+    assert bud.spent_this_month() == pytest.approx(0.004)
+    assert bud.status()["provisional_rows"] == 0
+
+
+def test_settle_never_rewrites_a_settled_row(bud):
+    bud.record(
+        project="p", model="m", served_model=None, prompt_tokens=1,
+        completion_tokens=0, kind="embedding", cost_state="provisional",
+    )
+    bud._conn.execute("UPDATE spend SET request_id = 'r1'")
+    bud._conn.commit()
+    assert bud.settle(request_ids=["r1"], cost_usd=0.01) == 1
+    # A second pass must be a no-op, or an at-least-once drain double-counts.
+    assert bud.settle(request_ids=["r1"], cost_usd=0.01) == 0
+    assert bud.spent_this_month() == pytest.approx(0.01)
+
+
+# -- telemetry privacy ------------------------------------------------------
+
+
+def test_scrub_drops_anything_not_allowlisted():
+    from app.telemetry import scrub
+
+    dirty = {
+        "model": "org/m",
+        "prompt": "my private prompt",
+        "user_ip": "1.2.3.4",
+        "hf_username": "someone",
+        "cwd": "C:/Users/Administrator/secret",
+        "prompt_tokens": 10,
+    }
+    clean = scrub(dirty)
+    assert clean == {"model": "org/m", "prompt_tokens": 10}
+    # Explicitly assert the dangerous ones are gone, so a future allowlist edit
+    # that re-admits them fails here rather than in production.
+    for banned in ("prompt", "user_ip", "hf_username", "cwd"):
+        assert banned not in clean
+
+
+def test_public_surfaces_cannot_report_internal_estate():
+    from app.telemetry import scrub
+
+    payload = {"model": "org/m", "host": "clopeux-desktop", "project": "vault-raggae"}
+    assert scrub(payload, public_surface=True) == {"model": "org/m"}
+    # Internal senders may still report them.
+    assert scrub(payload)["host"] == "clopeux-desktop"
+
+
+def test_record_builder_silently_drops_disallowed_fields():
+    from app.telemetry import Record
+
+    r = Record(kind="inference", source="vault-inference").set(
+        model="org/m", prompt_tokens=5, prompt="leak me"
+    )
+    out = r.to_dict()
+    assert "prompt" not in out
+    assert out["model"] == "org/m"
+    assert out["cost_state"] == "settled"
+
+
 # -- auth ------------------------------------------------------------------
 
 

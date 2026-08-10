@@ -159,13 +159,67 @@ that repo already owns the ledger schema.
 - **Per-request provider price changes.** Prices are synced periodically; a
   mid-period change is not backfilled onto existing rows.
 
-## Open questions
+## Decisions
 
-1. **ZeroGPU and Spaces have no local process to spool from.** They run on HF.
-   Either a collector polls the HF API on a schedule (needs approval and a time
-   constraint under AUTOMATION_POLICY) or the Space posts its own usage. The
-   second is cheaper and loop-free — worth deciding before building.
-2. **Flush interval.** Every couple of minutes is near-live but multiplies API
-   writes. Batching per flush keeps it to one request per interval per source.
-3. **Retention.** Per-request rows are the interesting ones for debugging but
-   grow fastest. Roll up to hourly after some window?
+### Spaces post their own usage — under a strict allowlist
+
+Chosen over a polling collector: cheaper, loop-free, no scheduled task to get
+approved. But **most Spaces are public**, and a public Space emitting telemetry
+is an exfiltration path pointed at our own API, carrying data from people who
+never agreed to it.
+
+So `app/telemetry.py` builds records from a **fixed allowlist**, not a denylist.
+A denylist fails open — the day a field is added it ships by default and nobody
+notices until it is in the database. Never emitted, from any surface:
+
+- prompt or completion text, **or any hash of it** (a hash still correlates a
+  user across records, and short prompts brute-force trivially)
+- end-user identifiers: IP, session id, HF username, visitor info
+- file paths and cwd from a Space, which routinely embed usernames
+- anything at all from the request body
+
+Public surfaces get a narrower list again: no `host`, `project`, or `backend`.
+A public Space has no business describing our internal estate.
+
+**The API must re-scrub on ingest.** Filtering only at the sender trusts a
+client we do not control: a Space's posting key can leak, and anything holding
+it can then post arbitrary JSON. Give Spaces a **write-only key scoped to
+`kind: space`**, distinct from the internal telemetry key, so a leak cannot read
+anything or forge records for other surfaces.
+
+Implemented: `scrub()` and `Record` in `app/telemetry.py`, with tests asserting
+the dangerous fields stay out.
+
+### Hourly rollup from the start
+
+Not retrofitted later. Per-request rows stay for a short debugging window; the
+hourly grain is the durable one.
+
+### Embedding cost settles retroactively
+
+Embedding cost is knowable, but only after a period — so the record is written
+**provisional at $0** and corrected by an hourly pass. Deliberately not
+estimated at write time: a guess would be indistinguishable from a real figure,
+which is worse than a visible gap.
+
+Implemented in `budget.py`:
+
+- `cost_state` column, `settled` or `provisional`
+- `provisional_rows()` — the input to the hourly pass
+- `settle(request_ids, cost_usd)` — splits one settled total across the rows it
+  covers, preserving per-project attribution instead of dumping a lump sum
+- **settled rows are never rewritten.** A second pass is a no-op, because the
+  drain is at-least-once and a double-settle would double-count.
+- `/v1/budget` reports `provisional_rows`, so a spend figure that is still
+  missing costs says so.
+
+### HF folds into the existing architecture
+
+Third sibling to `ai_sessions` and `input`. No new patterns.
+
+## Remaining open question
+
+**Flush interval.** Every couple of minutes is near-live but multiplies API
+writes; one batched request per interval per source keeps it bounded. Hourly
+rollup means the display is hourly anyway, so a longer flush may cost nothing
+in practice — worth setting deliberately rather than defaulting.
