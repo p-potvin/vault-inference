@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from app import main
 from app.budget import Budget, BudgetExceeded
 from app.registry import resolve_remote
+from app.remote import ChatResult
 
 
 @pytest.fixture
@@ -25,7 +26,14 @@ def bud(tmp_path, monkeypatch):
 @pytest.fixture
 def client(monkeypatch, bud):
     async def fake_chat(model, messages, max_tokens, temperature, top_p):
-        return "pong", f"{model}-Turbo", 10, 5
+        return ChatResult(
+            text="pong",
+            served_model=f"{model}-Turbo",
+            prompt_tokens=10,
+            completion_tokens=5,
+            provider="together",
+            finish_reason="stop",
+        )
 
     async def fake_embed(model, texts):
         return [[0.0, 1.0]] * len(texts), model, 3
@@ -185,7 +193,7 @@ def test_paid_calls_are_serialised_so_the_cap_cannot_be_raced(client, bud, monke
         peak = max(peak, concurrent)
         await _asyncio.sleep(0.02)
         concurrent -= 1
-        return "x", model, 1, 1
+        return ChatResult(text="x", served_model=model, prompt_tokens=1, completion_tokens=1)
 
     monkeypatch.setattr(main.remote, "chat", slow_chat)
     payload = {"model": "code-paid", "messages": [{"role": "user", "content": "x"}]}
@@ -313,7 +321,30 @@ def test_free_tokens_do_not_count_against_the_token_cap(bud, monkeypatch):
 def test_cost_math(bud):
     bud._pricing = {"m": {"input_per_mtok": 0.06, "output_per_mtok": 0.20}}
     # 1M input at $0.06 + 1M output at $0.20
-    assert bud.price_of("m", 1_000_000, 1_000_000) == pytest.approx(0.26)
+    cost, exact = bud.price_of("m", 1_000_000, 1_000_000)
+    assert cost == pytest.approx(0.26)
+    assert exact is False  # no provider given -> worst-case rate, not exact
+
+
+def test_actual_provider_prices_exactly_not_worst_case(bud):
+    """`x-inference-provider` names who served it, so guessing is unnecessary."""
+    bud._pricing = {
+        "m": {
+            "input_per_mtok": 9.0,  # worst-case across providers
+            "output_per_mtok": 9.0,
+            "free": False,
+            "providers": {
+                "cheapo": {"input_per_mtok": 1.0, "output_per_mtok": 1.0},
+                "spendy": {"input_per_mtok": 9.0, "output_per_mtok": 9.0},
+            },
+        }
+    }
+    cost, exact = bud.price_of("m", 1_000_000, 0, provider="cheapo")
+    assert (cost, exact) == (pytest.approx(1.0), True)
+
+    # Unknown provider must NOT silently price at zero — fall back to worst case.
+    cost, exact = bud.price_of("m", 1_000_000, 0, provider="never-heard-of-it")
+    assert (cost, exact) == (pytest.approx(9.0), False)
 
 
 def test_unpriced_reporting_reflects_pricing_not_history(bud):
@@ -322,6 +353,91 @@ def test_unpriced_reporting_reflects_pricing_not_history(bud):
     assert bud.status()["unknown_price_models"] == ["m"]
     bud._pricing = {"m": {"input_per_mtok": 1.0, "output_per_mtok": 1.0}}
     assert bud.status()["unknown_price_models"] == []
+
+
+# -- provisional cost / hourly settle --------------------------------------
+
+
+def test_embedding_cost_is_provisional_not_a_guess(client, bud):
+    client.post("/v1/embeddings", json={"model": "embed", "input": ["a"]})
+    rows = bud.provisional_rows(kind="embedding")
+    assert len(rows) == 1
+    # Recorded at zero, flagged as unfinished, NOT estimated. Embeddings are
+    # billed by time and a guess would be indistinguishable from a real figure.
+    assert bud.status()["provisional_rows"] == 1
+    assert bud.spent_this_month() == 0.0
+
+
+def test_settle_replaces_provisional_cost_and_splits_it(bud):
+    for rid in ("r1", "r2"):
+        bud.record(
+            project="vault-raggae", model="BAAI/bge-m3", served_model=None,
+            prompt_tokens=10, completion_tokens=0, kind="embedding",
+            cost_state="provisional",
+        )
+        bud._conn.execute("UPDATE spend SET request_id = ? WHERE request_id IS NULL", (rid,))
+    bud._conn.commit()
+
+    n = bud.settle(request_ids=["r1", "r2"], cost_usd=0.004)
+    assert n == 2
+    assert bud.spent_this_month() == pytest.approx(0.004)
+    assert bud.status()["provisional_rows"] == 0
+
+
+def test_settle_never_rewrites_a_settled_row(bud):
+    bud.record(
+        project="p", model="m", served_model=None, prompt_tokens=1,
+        completion_tokens=0, kind="embedding", cost_state="provisional",
+    )
+    bud._conn.execute("UPDATE spend SET request_id = 'r1'")
+    bud._conn.commit()
+    assert bud.settle(request_ids=["r1"], cost_usd=0.01) == 1
+    # A second pass must be a no-op, or an at-least-once drain double-counts.
+    assert bud.settle(request_ids=["r1"], cost_usd=0.01) == 0
+    assert bud.spent_this_month() == pytest.approx(0.01)
+
+
+# -- telemetry privacy ------------------------------------------------------
+
+
+def test_scrub_drops_anything_not_allowlisted():
+    from app.telemetry import scrub
+
+    dirty = {
+        "model": "org/m",
+        "prompt": "my private prompt",
+        "user_ip": "1.2.3.4",
+        "hf_username": "someone",
+        "cwd": "C:/Users/Administrator/secret",
+        "prompt_tokens": 10,
+    }
+    clean = scrub(dirty)
+    assert clean == {"model": "org/m", "prompt_tokens": 10}
+    # Explicitly assert the dangerous ones are gone, so a future allowlist edit
+    # that re-admits them fails here rather than in production.
+    for banned in ("prompt", "user_ip", "hf_username", "cwd"):
+        assert banned not in clean
+
+
+def test_public_surfaces_cannot_report_internal_estate():
+    from app.telemetry import scrub
+
+    payload = {"model": "org/m", "host": "clopeux-desktop", "project": "vault-raggae"}
+    assert scrub(payload, public_surface=True) == {"model": "org/m"}
+    # Internal senders may still report them.
+    assert scrub(payload)["host"] == "clopeux-desktop"
+
+
+def test_record_builder_silently_drops_disallowed_fields():
+    from app.telemetry import Record
+
+    r = Record(kind="inference", source="vault-inference").set(
+        model="org/m", prompt_tokens=5, prompt="leak me"
+    )
+    out = r.to_dict()
+    assert "prompt" not in out
+    assert out["model"] == "org/m"
+    assert out["cost_state"] == "settled"
 
 
 # -- auth ------------------------------------------------------------------

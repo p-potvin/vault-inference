@@ -206,25 +206,38 @@ async def chat(req: ChatRequest, x_vw_project: str | None = Header(default=None)
         async with _spend_gate(model_id):
             budget.check(model_id)
             t0 = time.perf_counter()
-            text, served, p_tok, c_tok = await remote.chat(
+            res = await remote.chat(
                 model_id, messages, max_tokens, req.temperature, req.top_p
             )
             latency_ms = int((time.perf_counter() - t0) * 1000)
             budget.record(
                 project=project,
                 model=model_id,
-                served_model=served,
-                prompt_tokens=p_tok,
-                completion_tokens=c_tok,
+                served_model=res.served_model,
+                prompt_tokens=res.prompt_tokens,
+                completion_tokens=res.completion_tokens,
                 latency_ms=latency_ms,
+                provider=res.provider,
+                finish_reason=res.finish_reason,
+                request_id=res.request_id,
+                provider_ms=res.provider_ms,
+                queue_ms=res.queue_ms,
+                cached_tokens=res.cached_tokens,
             )
         return ChatResponse(
             id=f"chatcmpl-{uuid.uuid4().hex[:24]}",
             created=int(time.time()),
-            model=served or model_id,
-            choices=[Choice(message=Message(role="assistant", content=text))],
+            model=res.served_model or model_id,
+            choices=[
+                Choice(
+                    message=Message(role="assistant", content=res.text),
+                    finish_reason=res.finish_reason or "stop",
+                )
+            ],
             usage=Usage(
-                prompt_tokens=p_tok, completion_tokens=c_tok, total_tokens=p_tok + c_tok
+                prompt_tokens=res.prompt_tokens,
+                completion_tokens=res.completion_tokens,
+                total_tokens=res.prompt_tokens + res.completion_tokens,
             ),
         )
     except BudgetExceeded as e:
@@ -326,6 +339,9 @@ async def embeddings(
             completion_tokens=0,
             kind="embedding",
             latency_ms=int((time.perf_counter() - t0) * 1000),
+            # Embeddings are billed by time, which is not knowable now. Recorded
+            # at $0 and corrected by the hourly settle pass, rather than guessed.
+            cost_state="provisional",
         )
     except (BudgetExceeded, remote.RemoteError) as e:
         raise HTTPException(status_code=503, detail=str(e)) from e

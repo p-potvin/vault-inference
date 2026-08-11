@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import datetime
 
 import httpx
 
@@ -29,6 +31,48 @@ class RemoteError(RuntimeError):
         super().__init__(f"HF router {status}: {detail}")
         self.status = status
         self.detail = detail
+
+
+@dataclass
+class ChatResult:
+    """Everything one call tells us, not just the text.
+
+    The router is far more forthcoming than it first appears. `x-inference-provider`
+    names the provider that ACTUALLY served the request, which means cost can be
+    computed exactly instead of assuming the priciest live provider. The timing
+    headers separate provider compute from our own wall clock, so queueing is
+    visible rather than folded into latency.
+    """
+
+    text: str
+    served_model: str | None
+    prompt_tokens: int
+    completion_tokens: int
+    cached_tokens: int = 0
+    provider: str | None = None
+    finish_reason: str | None = None
+    request_id: str | None = None
+    provider_ms: int | None = None
+    queue_ms: int | None = None
+
+
+def _timing(headers) -> tuple[int | None, int | None]:
+    """(provider_ms, queue_ms) from the router's timing headers."""
+
+    def parse(name: str):
+        raw = headers.get(name)
+        if not raw:
+            return None
+        try:
+            # 3.11+ parses the trailing Z directly; no substitution needed.
+            return datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+
+    received, start, end = parse("x-api-received"), parse("x-api-call-start"), parse("x-api-call-end")
+    provider_ms = int((end - start).total_seconds() * 1000) if start and end else None
+    queue_ms = int((start - received).total_seconds() * 1000) if received and start else None
+    return provider_ms, queue_ms
 
 
 def _token() -> str:
@@ -65,8 +109,8 @@ async def chat(
     max_tokens: int,
     temperature: float,
     top_p: float,
-) -> tuple[str, str | None, int, int]:
-    """Returns (text, served_model, prompt_tokens, completion_tokens)."""
+) -> ChatResult:
+    """One chat completion, with everything the router discloses about it."""
     payload = {
         "model": model,
         "messages": messages,
@@ -102,11 +146,18 @@ async def chat(
             )
         text = msg["reasoning_content"]
 
-    return (
-        text,
-        data.get("model"),
-        int(usage.get("prompt_tokens", 0)),
-        int(usage.get("completion_tokens", 0)),
+    provider_ms, queue_ms = _timing(r.headers)
+    return ChatResult(
+        text=text,
+        served_model=data.get("model"),
+        prompt_tokens=int(usage.get("prompt_tokens", 0)),
+        completion_tokens=int(usage.get("completion_tokens", 0)),
+        cached_tokens=int(usage.get("cached_tokens", 0) or 0),
+        provider=r.headers.get("x-inference-provider"),
+        finish_reason=choice.get("finish_reason"),
+        request_id=r.headers.get("X-Request-ID"),
+        provider_ms=provider_ms,
+        queue_ms=queue_ms,
     )
 
 

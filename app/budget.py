@@ -66,6 +66,17 @@ CREATE TABLE IF NOT EXISTS spend (
     kind          TEXT    NOT NULL DEFAULT 'chat',
     is_free       INTEGER NOT NULL DEFAULT 0,
     latency_ms    INTEGER NOT NULL DEFAULT 0,
+    provider      TEXT,
+    finish_reason TEXT,
+    request_id    TEXT,
+    provider_ms   INTEGER,
+    queue_ms      INTEGER,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    priced_exactly INTEGER NOT NULL DEFAULT 0,
+    -- 'settled' or 'provisional'. Embeddings are billed by time and only become
+    -- knowable after the fact, so their cost is corrected by a later pass
+    -- rather than guessed at write time.
+    cost_state    TEXT    NOT NULL DEFAULT 'settled',
     prompt_tokens     INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     cost_usd      REAL    NOT NULL DEFAULT 0.0
@@ -112,6 +123,23 @@ class Budget:
             ("kind", "ALTER TABLE spend ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat'"),
             ("is_free", "ALTER TABLE spend ADD COLUMN is_free INTEGER NOT NULL DEFAULT 0"),
             ("latency_ms", "ALTER TABLE spend ADD COLUMN latency_ms INTEGER NOT NULL DEFAULT 0"),
+            ("provider", "ALTER TABLE spend ADD COLUMN provider TEXT"),
+            ("finish_reason", "ALTER TABLE spend ADD COLUMN finish_reason TEXT"),
+            ("request_id", "ALTER TABLE spend ADD COLUMN request_id TEXT"),
+            ("provider_ms", "ALTER TABLE spend ADD COLUMN provider_ms INTEGER"),
+            ("queue_ms", "ALTER TABLE spend ADD COLUMN queue_ms INTEGER"),
+            (
+                "cached_tokens",
+                "ALTER TABLE spend ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "priced_exactly",
+                "ALTER TABLE spend ADD COLUMN priced_exactly INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "cost_state",
+                "ALTER TABLE spend ADD COLUMN cost_state TEXT NOT NULL DEFAULT 'settled'",
+            ),
         ):
             if col not in have:
                 self._conn.execute(ddl)
@@ -156,10 +184,22 @@ class Budget:
             all_free = bool(live) and all(p.get("is_free") for p in live)
             if best_in is None and best_out is None and not all_free:
                 continue
+            # Per-provider rates too. The response header `x-inference-provider`
+            # names who actually served a request, so cost can be computed
+            # exactly rather than falling back to the worst-case rate above.
+            by_provider = {
+                p["provider"]: {
+                    "input_per_mtok": float((p.get("pricing") or {}).get("input") or 0.0),
+                    "output_per_mtok": float((p.get("pricing") or {}).get("output") or 0.0),
+                }
+                for p in live
+                if p.get("provider") and (p.get("pricing") or p.get("is_free"))
+            }
             prices[model_id] = {
                 "input_per_mtok": best_in or 0.0,
                 "output_per_mtok": best_out or 0.0,
                 "free": all_free,
+                "providers": by_provider,
             }
 
         path = self.db_path.parent / "pricing.json"
@@ -181,14 +221,32 @@ class Budget:
     def is_priced(self, model: str) -> bool:
         return model in self._pricing
 
-    def price_of(self, model: str, prompt_tokens: int, completion_tokens: int) -> float:
+    def price_of(
+        self,
+        model: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        provider: str | None = None,
+    ) -> tuple[float, bool]:
+        """Cost in USD, and whether it is exact.
+
+        Exact when the actual provider is known and has a published rate. Falls
+        back to the most expensive live provider otherwise, which overstates
+        rather than understates — the safe direction for a spend guard.
+        """
         entry = self._pricing.get(model)
         if not entry or entry.get("free"):
-            return 0.0
-        return (
-            prompt_tokens * entry.get("input_per_mtok", 0.0)
-            + completion_tokens * entry.get("output_per_mtok", 0.0)
+            return 0.0, bool(entry and entry.get("free"))
+
+        rates = (entry.get("providers") or {}).get(provider) if provider else None
+        exact = rates is not None
+        if rates is None:
+            rates = entry
+        cost = (
+            prompt_tokens * rates.get("input_per_mtok", 0.0)
+            + completion_tokens * rates.get("output_per_mtok", 0.0)
         ) / 1_000_000
+        return cost, exact
 
     # -- accounting --------------------------------------------------------
 
@@ -248,14 +306,26 @@ class Budget:
         completion_tokens: int,
         kind: str = "chat",
         latency_ms: int = 0,
+        provider: str | None = None,
+        finish_reason: str | None = None,
+        request_id: str | None = None,
+        provider_ms: int | None = None,
+        queue_ms: int | None = None,
+        cached_tokens: int = 0,
+        cost_state: str = "settled",
     ) -> float:
-        cost = self.price_of(model, prompt_tokens, completion_tokens)
+        cost, exact = self.price_of(model, prompt_tokens, completion_tokens, provider)
+        if cost_state == "provisional":
+            # Cost is not knowable yet; settle() fills it in later. Writing a
+            # guess here would be indistinguishable from a real figure.
+            cost, exact = 0.0, False
         free = 1 if self.is_free(model) else 0
         with self._lock:
             self._conn.execute(
                 "INSERT INTO spend (ts, day, month, project, model, served_model, kind, "
-                "is_free, latency_ms, prompt_tokens, completion_tokens, cost_usd) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "is_free, latency_ms, provider, finish_reason, request_id, provider_ms, "
+                "queue_ms, cached_tokens, priced_exactly, cost_state, prompt_tokens, "
+                "completion_tokens, cost_usd) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     datetime.now(UTC).isoformat(timespec="seconds"),
                     self._today(),
@@ -266,6 +336,14 @@ class Budget:
                     kind,
                     free,
                     latency_ms,
+                    provider,
+                    finish_reason,
+                    request_id,
+                    provider_ms,
+                    queue_ms,
+                    cached_tokens,
+                    1 if exact else 0,
+                    cost_state,
                     prompt_tokens,
                     completion_tokens,
                     cost,
@@ -273,6 +351,54 @@ class Budget:
             )
             self._conn.commit()
         return cost
+
+    # -- reconciliation ----------------------------------------------------
+
+    def settle(self, *, request_ids: list[str], cost_usd: float) -> int:
+        """Replace the cost of provisional rows once the real figure is known.
+
+        Embeddings are billed by time, which is not knowable when the request
+        returns, so they are written provisional at $0 and corrected here by an
+        hourly pass. Splitting one settled total across the rows it covers keeps
+        per-project attribution intact instead of dumping it in a lump.
+
+        Only provisional rows are touched. A settled row is never rewritten —
+        silently mutating history would make the ledger untrustworthy, and a
+        double-settle would double-count.
+        """
+        if not request_ids:
+            return 0
+        with self._lock:
+            placeholders = ",".join("?" * len(request_ids))
+            rows = self._conn.execute(
+                f"SELECT id FROM spend WHERE request_id IN ({placeholders}) "
+                f"AND cost_state = 'provisional'",
+                request_ids,
+            ).fetchall()
+            if not rows:
+                return 0
+            per_row = cost_usd / len(rows)
+            self._conn.executemany(
+                "UPDATE spend SET cost_usd = ?, cost_state = 'settled', "
+                "priced_exactly = 1 WHERE id = ?",
+                [(per_row, r[0]) for r in rows],
+            )
+            self._conn.commit()
+            return len(rows)
+
+    def provisional_rows(self, kind: str | None = None) -> list[dict]:
+        """Rows still awaiting a real cost. Input to the hourly settle pass."""
+        sql = "SELECT id, ts, kind, model, request_id FROM spend WHERE cost_state = 'provisional'"
+        params: list = []
+        if kind:
+            sql += " AND kind = ?"
+            params.append(kind)
+        with self._lock:
+            rows = self._conn.execute(sql + " ORDER BY id", params).fetchall()
+        return [
+            {"id": r[0], "ts": r[1], "kind": r[2], "model": r[3], "request_id": r[4]}
+            for r in rows
+        ]
 
     # -- reporting ---------------------------------------------------------
 
@@ -299,6 +425,10 @@ class Budget:
             used = self._conn.execute(
                 "SELECT DISTINCT model FROM spend WHERE month = ?", (month,)
             ).fetchall()
+            pending = self._conn.execute(
+                "SELECT COUNT(*) FROM spend WHERE month = ? AND cost_state = 'provisional'",
+                (month,),
+            ).fetchone()[0]
 
         # Checked against current pricing, not against $0 rows: a row can be $0
         # because it predates the first sync, and reporting that as unpriced
@@ -319,6 +449,9 @@ class Budget:
             "billable_tokens_this_month": self.billable_tokens_this_month(),
             "monthly_token_cap": settings.monthly_token_cap,
             "priced_models_known": len(self._pricing),
+            # Rows whose cost is not final. Until the hourly settle pass runs,
+            # estimated_spend_usd is missing whatever these turn out to cost.
+            "provisional_rows": pending,
             "prompt_tokens": p_tok,
             "completion_tokens": c_tok,
             "by_project": [
