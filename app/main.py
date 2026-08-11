@@ -22,7 +22,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
 
-from . import remote
+from . import remote, run_telemetry
 from .budget import BudgetExceeded, budget
 from .config import settings
 from .registry import (
@@ -163,7 +163,7 @@ async def sync_pricing() -> dict:
     return {"priced_models": n}
 
 
-async def _local_fallback(req: ChatRequest, messages: list[dict], why: str):
+async def _local_fallback(req: ChatRequest, messages: list[dict], why: str, project: str):
     """Serve from the local GPU. Returns None if unavailable."""
     if not settings.enable_local_fallback:
         return None
@@ -181,9 +181,24 @@ async def _local_fallback(req: ChatRequest, messages: list[dict], why: str):
             return None
 
         log.warning("falling back to local %s (%s)", alias, why)
-        return await run_blocking(
+        t0 = time.perf_counter()
+        result = await run_blocking(
             engine.generate, alias, messages, req.max_tokens, req.temperature, req.top_p
         )
+        _, p_tok, c_tok = result
+        # Local runs go into the SAME series as remote ones, which is the point:
+        # "how often did HF fail and the 3060 cover for it" is only answerable
+        # if both sides are recorded. `why` carries the reason across.
+        run_telemetry.emit_local_run(
+            project=project,
+            model=alias,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+            backend="transformers",
+            why=why,
+        )
+        return result
     except Exception as e:  # noqa: BLE001 - fallback failing must surface the original cause
         log.error("local fallback failed: %s", e)
         return None
@@ -242,6 +257,9 @@ async def chat(req: ChatRequest, x_vw_project: str | None = Header(default=None)
         )
     except BudgetExceeded as e:
         budget_error = str(e)
+        # A refusal is a real outcome for the project that hit it. Without this,
+        # "why did my job stop producing" has no answer in the dashboard.
+        run_telemetry.emit_rejection(project=project, model=model_id, reason=str(e))
     except remote.RemoteError as e:
         # Only fall back when the REMOTE is genuinely unavailable. A 4xx is our
         # own request being wrong (bad auth, bad model, max_tokens too low for a
@@ -251,7 +269,7 @@ async def chat(req: ChatRequest, x_vw_project: str | None = Header(default=None)
             raise HTTPException(status_code=e.status, detail=e.detail) from e
         budget_error = str(e)
 
-    local = await _local_fallback(req, messages, budget_error or "remote failed")
+    local = await _local_fallback(req, messages, budget_error or "remote failed", project)
     if local is None:
         raise HTTPException(status_code=503, detail=budget_error or "remote and local both failed")
     text, p_tok, c_tok = local
@@ -282,6 +300,7 @@ async def _sse(req: ChatRequest, messages: list[dict], model_id: str, project: s
     try:
         budget.check(model_id)
     except BudgetExceeded as e:
+        run_telemetry.emit_rejection(project=project, model=model_id, reason=str(e))
         yield frame({"role": "assistant"})
         yield frame({"content": f"[budget] {e}"}, finish="stop")
         yield "data: [DONE]\n\n"
@@ -343,7 +362,12 @@ async def embeddings(
             # at $0 and corrected by the hourly settle pass, rather than guessed.
             cost_state="provisional",
         )
-    except (BudgetExceeded, remote.RemoteError) as e:
+    except BudgetExceeded as e:
+        run_telemetry.emit_rejection(
+            project=_project(x_vw_project), model=model_id, reason=str(e), kind="embedding"
+        )
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    except remote.RemoteError as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
 
     return EmbeddingResponse(

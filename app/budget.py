@@ -52,6 +52,7 @@ import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import run_telemetry
 from .config import settings
 
 _SCHEMA = """
@@ -350,6 +351,29 @@ class Budget:
                 ),
             )
             self._conn.commit()
+
+        # Emitted after the ledger commit, and outside the lock: the spend row
+        # is the source of truth, and telemetry must never widen the window that
+        # serialises paid calls.
+        run_telemetry.emit_run(
+            project=project,
+            model=model,
+            served_model=served_model,
+            kind=kind,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+            latency_ms=latency_ms,
+            provider=provider,
+            finish_reason=finish_reason,
+            request_id=request_id,
+            provider_ms=provider_ms,
+            queue_ms=queue_ms,
+            cost_usd=cost,
+            priced_exactly=exact,
+            cost_state=cost_state,
+            is_free=bool(free),
+        )
         return cost
 
     # -- reconciliation ----------------------------------------------------
@@ -384,7 +408,15 @@ class Budget:
                 [(per_row, r[0]) for r in rows],
             )
             self._conn.commit()
-            return len(rows)
+            settled = len(rows)
+
+        # Push the same correction at the telemetry store, outside the lock.
+        # The API applies the identical rule (provisional rows only, total split
+        # across them), so a replay is a no-op there too — and it recomputes the
+        # affected hourly rollup cells, which would otherwise keep showing the
+        # provisional figure forever.
+        run_telemetry.settle_costs(request_ids=request_ids, cost_usd=cost_usd)
+        return settled
 
     def provisional_rows(self, kind: str | None = None) -> list[dict]:
         """Rows still awaiting a real cost. Input to the hourly settle pass."""
