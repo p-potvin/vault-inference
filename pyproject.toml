@@ -40,6 +40,16 @@ torch = { index = "pytorch-cu121" }
 line-length = 100
 target-version = "py312"
 
+[tool.ruff.lint.per-file-ignores]
+# run_telemetry.py swallows every exception on purpose, in every path. It sits
+# on the request hot path, and a telemetry failure — a missing ADK, an
+# unreachable API, a malformed field — must never turn a served response into a
+# 500. Logging inside these handlers is also avoided: the failure modes are
+# per-request, so it would flood the log with the same line thousands of times.
+# The blindness is the design, not an oversight, so it is declared once here
+# rather than as nine scattered noqa comments.
+"app/run_telemetry.py" = ["BLE001", "S110"]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
