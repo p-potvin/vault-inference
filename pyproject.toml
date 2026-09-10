@@ -25,16 +25,22 @@ dev = [
     "ruff>=0.8",
 ]
 
-# torch cu121 wheels are not on PyPI. `explicit = true` means this index is used
+# torch CUDA wheels are not on PyPI. `explicit = true` means this index is used
 # ONLY for the packages mapped to it below, so everything else still resolves
 # from PyPI normally.
+#
+# cu126 rather than cu121: the declared pin here has been torch==2.13.0 for a
+# while, but no 2.13.0 build exists on the cu121 index, so the venv silently sat
+# on 2.5.1+cu121. cu126 has 2.13.0 and is the build vault-explorer,
+# vault-streaming and ColONEL-KFC already run, so this venv now shares their
+# torch/lib on disk via uv's hardlinked cache instead of carrying its own ~4.5 GB.
 [[tool.uv.index]]
-name = "pytorch-cu121"
-url = "https://download.pytorch.org/whl/cu121"
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
 explicit = true
 
 [tool.uv.sources]
-torch = { index = "pytorch-cu121" }
+torch = { index = "pytorch-cu126" }
 
 [tool.ruff]
 line-length = 100
