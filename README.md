@@ -80,9 +80,9 @@ set shifts.
 
 | Role | Currently | Cost | For |
 |---|---|---|---|
-| `free` | prism-ml/Ternary-Bonsai-27B-gguf | **free** | anything it can carry |
-| `code` | prism-ml/Ternary-Bonsai-27B-gguf | **free** | decompile, script gen, tech-oracle |
-| `general` | prism-ml/Ternary-Bonsai-27B-gguf | **free** | toolkit, flowwer, identities |
+| `free` | prism-ml/Ternary-Bonsai-27B-gguf | **not free** | anything it can carry |
+| `code` | prism-ml/Ternary-Bonsai-27B-gguf | **not free** | decompile, script gen, tech-oracle |
+| `general` | prism-ml/Ternary-Bonsai-27B-gguf | **not free** | toolkit, flowwer, identities |
 | `code-paid` | Qwen/Qwen2.5-Coder-32B-Instruct | $0.06/$0.20 per M | when free is not good enough |
 | `general-paid` | deepseek-ai/DeepSeek-V4-Flash | $0.14/$0.28 per M | as above |
 | `reasoning` | deepseek-ai/DeepSeek-R1 | $0.70/$2.50 per M | expensive — use sparingly |
@@ -108,7 +108,7 @@ VaultWares Docs under REQUEST_RATE_LIMITING and AUTOMATION_POLICY.
 |---|---|---|
 | Inference credits | **~$2 per MONTH** | yes |
 | ZeroGPU | 30 min/day of 96 GB VRAM | no — Gradio Spaces only |
-| Free models | unlimited | yes — **prefer these** |
+| Free models | Not exactly free, still a cost associated | yes — **prefer these** |
 
 **Per month, not per day.** At Qwen2.5-Coder-32B rates that is ~10M output
 tokens for the whole month, and a paid reasoning model burns it far faster:
@@ -123,20 +123,14 @@ ZeroGPU is separate and genuinely tight — 30 min/day of wall-clock, Gradio
 Spaces only, so this gateway cannot reach it. Listed so nobody plans capacity
 around it here.
 
-## Use the free model
-
-`prism-ml/Ternary-Bonsai-27B-gguf` is currently **free**, and the `free`, `code`
-and `general` roles all point at it. Paid models sit behind explicit `-paid`
-roles so reaching for one is a deliberate act.
-
-**Check what is free or cheapest before adding any role:**
+**Check what is almost free or cheapest before adding any role:**
 <https://huggingface.co/inference/models?asc_sort=pricingInput>
 
 Bonsai is a *reasoning* model with a quirk worth knowing: it writes its chain of
 thought to `reasoning_content` and only emits `content` at the very end. Give it
 too few tokens and you get a valid `200 OK` containing an empty string. Measured
 on a trivial rename: 1290 tokens one run, 1682 the next, so the gateway forces a
-floor of 3000 `max_tokens` for it. Free, so the extra tokens cost nothing.
+floor of 3000 `max_tokens` for it.
 
 ## The budget guard, and why it is only an estimate
 
